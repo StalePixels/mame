@@ -102,7 +102,8 @@
 #define NOMREQ_B3(k, a)  NOMREQ_B2(k, a) [[fallthrough]]; case (k) + 2: NOMREQ_STEP((a), (k) + 3)
 #define NOMREQ_B4(k, a)  NOMREQ_B3(k, a) [[fallthrough]]; case (k) + 3: NOMREQ_STEP((a), (k) + 4)
 #define NOMREQ_B5(k, a)  NOMREQ_B4(k, a) [[fallthrough]]; case (k) + 4: NOMREQ_STEP((a), (k) + 5)
-#define NOMREQ_B7(k, a)  NOMREQ_B5(k, a) [[fallthrough]]; case (k) + 5: NOMREQ_STEP((a), (k) + 6); [[fallthrough]]; case (k) + 6: NOMREQ_STEP((a), (k) + 7)
+#define NOMREQ_B6(k, a)  NOMREQ_B5(k, a) [[fallthrough]]; case (k) + 5: NOMREQ_STEP((a), (k) + 6)
+#define NOMREQ_B7(k, a)  NOMREQ_B6(k, a) [[fallthrough]]; case (k) + 6: NOMREQ_STEP((a), (k) + 7)
 
 #define NOMREQ_BODY(k, n, a) \
 	if (!REENTER && !NOMREQ_EN) { \
@@ -117,9 +118,19 @@
 	} else { NOMREQ_B##n(k, a) }
 
 #define NOMREQ2(k, a)  (k): NOMREQ_BODY(k, 2, a)
+#define NOMREQ3(k, a)  (k): NOMREQ_BODY(k, 3, a)
 #define NOMREQ4(k, a)  (k): NOMREQ_BODY(k, 4, a)
 #define NOMREQ5(k, a)  (k): NOMREQ_BODY(k, 5, a)
+#define NOMREQ6(k, a)  (k): NOMREQ_BODY(k, 6, a)
 #define NOMREQ7(k, a)  (k): NOMREQ_BODY(k, 7, a)
+
+// Turbo timing (z80n): the opcode that runs next, as its prefix bytes followed by the opcode, decides
+// whether it leaves out the internal T-states of the NOMREQ*_T steps. Every other CPU runs them.
+#define TURBO_DECODE(opcode) \
+	do { if constexpr (Derived::HAS_TURBO) static_cast<Derived *>(this)->Derived::turbo_decode(opcode); } while (0)
+#define TURBO_OP (Derived::HAS_TURBO && static_cast<Derived *>(this)->Derived::turbo_op())
+#define NOMREQ_T(k, a)  (k): if (!TURBO_OP) { NOMREQ_STEP((a), (k) + 1) }
+#define NOMREQ2_T(k, a) (k): if (!TURBO_OP) { NOMREQ_BODY(k, 2, a) }
 
 // The composites start at label k and end on the last of their labels; the sequence continues with a
 // [[fallthrough]]; in front of the next label.
@@ -201,7 +212,7 @@
 		(dst) = REENTER ? (u16(TDAT_L) | (u16(TDAT_H) << 8)) : (u16(rd_lo) | (u16(rd_hi) << 8));
 #define WM16(k, a)    (k): ACC_STEP((k), m_mreq_cycles, static_cast<Derived *>(this)->Derived::data_write(a, TDAT_L)); [[fallthrough]]; case (k) + 1: ACC_STEP((k) + 1, m_mreq_cycles, static_cast<Derived *>(this)->Derived::data_write((a) + 1, TDAT_H));
 // displacement of (XY+d); the 5 T-states of the address calculation go with PC-1 on the bus
-#define XY_DISP(k)    ARG8(k) [[fallthrough]]; case (k) + 2: m_ea = R16(2).w + s8(TDAT8); WZ = m_ea; NOMREQ_BODY((k) + 2, 5, PC - 1)
+#define XY_DISP(k)    ARG8(k) [[fallthrough]]; case (k) + 2: m_ea = R16(2).w + s8(TDAT8); WZ = m_ea; NOMREQ_BODY((k) + 2, 3, PC - 1) [[fallthrough]]; case NOMREQ2_T((k) + 5, PC - 1)
 
 #define R8(i)  (*m_reg[(i)])
 #define R16(p) (*m_rp[(p)])
@@ -632,6 +643,7 @@ void z80_device::execute_run_impl()
 			if (fetch<Derived, true, MODE_FETCH, REFRESH_EN>(op, m_step))
 				return;
 			m_step = 0;
+			TURBO_DECODE(op);
 			goto do_decode;
 		}
 		if (mode == MODE_HALT)
@@ -648,6 +660,7 @@ void z80_device::execute_run_impl()
 				return;
 			m_step = 0;
 			m_xy |= XY_DONE;
+			TURBO_DECODE(((m_xy & 3) == 1 ? 0xdd00 : 0xfd00) | op);
 			if (!xy_opcode_skipped<Derived>(op))
 				goto do_decode;
 		}
@@ -674,6 +687,7 @@ void z80_device::execute_run_impl()
 					if (fetch<Derived, false, MODE_FETCH_XY, REFRESH_EN>(op, 1))
 						return;
 					m_xy |= XY_DONE;
+					TURBO_DECODE(((m_xy & 3) == 1 ? 0xdd00 : 0xfd00) | op);
 					if (!xy_opcode_skipped<Derived>(op))
 						goto do_decode;
 				}
@@ -718,6 +732,7 @@ void z80_device::execute_run_impl()
 		debugger_instruction_hook(PC);
 		if (UNEXPECTED((fetch<Derived, false, MODE_FETCH, REFRESH_EN>(op, 1))))
 			return;
+		TURBO_DECODE(op);
 	do_decode:
 		if (UNEXPECTED((decode_op<Derived, false, NOMREQ_EN, REFRESH_EN>(op, 1))))
 			return;
@@ -743,6 +758,7 @@ Z80_NOINLINE bool z80_device::resume_step()
 		interrupted = fetch<Derived, true, MODE_FETCH_CB, true>(op, step);
 		if (interrupted)
 			break;
+		TURBO_DECODE(0xcb00 | op);
 		step = 1;
 		[[fallthrough]];
 	case MODE_CB:
@@ -753,6 +769,7 @@ Z80_NOINLINE bool z80_device::resume_step()
 		interrupted = fetch<Derived, true, MODE_FETCH_ED, true>(op, step);
 		if (interrupted)
 			break;
+		TURBO_DECODE(0xed00 | op);
 		step = 1;
 		[[fallthrough]];
 	case MODE_ED:
@@ -905,6 +922,7 @@ Z80_INLINE bool z80_device::fetch_next()
 	u8 op = 0;
 	if (fetch<Derived, false, MODE, REFRESH_EN>(op, 1))
 		return true;
+	TURBO_DECODE(((MODE == MODE_FETCH_CB) ? 0xcb00 : 0xed00) | op);
 	if constexpr (MODE == MODE_FETCH_CB)
 		return decode_cb<Derived, false, NOMREQ_EN>(op, 1);
 	else
@@ -1089,7 +1107,7 @@ Z80_INLINE bool z80_device::djnz(u8 op, u8 step_in)
 	}
 	switch (step)
 	{
-	case NOMREQ(1, IR_ADDR)
+	case NOMREQ_T(1, IR_ADDR)
 		[[fallthrough]];
 	case 2:
 		if (--B)
@@ -1097,7 +1115,9 @@ Z80_INLINE bool z80_device::djnz(u8 op, u8 step_in)
 				[[fallthrough]];
 			case ARG8(3)
 				[[fallthrough]];
-			case NOMREQ5(5, PC - 1)
+			case NOMREQ3(5, PC - 1)
+				[[fallthrough]];
+			case NOMREQ2_T(8, PC - 1)
 				[[fallthrough]];
 			case 10:
 				PC += s8(TDAT8); WZ = PC; if constexpr (Derived::HAS_T6A84) static_cast<Derived *>(this)->Derived::paged_jump();
@@ -1133,7 +1153,9 @@ Z80_INLINE bool z80_device::jr(u8 op, u8 step_in)
 	{
 	case ARG8(1)
 		[[fallthrough]];
-	case NOMREQ5(3, PC - 1)
+	case NOMREQ3(3, PC - 1)
+		[[fallthrough]];
+	case NOMREQ2_T(6, PC - 1)
 		[[fallthrough]];
 	case 8:
 		PC += s8(TDAT8); WZ = PC; if constexpr (Derived::HAS_T6A84) static_cast<Derived *>(this)->Derived::paged_jump();
@@ -1194,7 +1216,7 @@ Z80_INLINE bool z80_device::call_nn(u8 op, u8 step_in)
 	{
 	case ARG16(1, m_ea)
 		[[fallthrough]];
-	case NOMREQ(5, PC - 1)
+	case NOMREQ_T(5, PC - 1)
 		[[fallthrough]];
 	case 6:
 		WZ = m_ea;
@@ -1216,7 +1238,7 @@ Z80_INLINE bool z80_device::ret_cc(u8 op, u8 step_in, u8 cc)
 	u16 val = 0;
 	switch (step)
 	{
-	case NOMREQ(1, IR_ADDR)
+	case NOMREQ_T(1, IR_ADDR)
 		[[fallthrough]];
 	case 2:
 		if (cond(cc))
@@ -1281,7 +1303,9 @@ Z80_INLINE bool z80_device::add_hl_rp(u8 op, u8 step_in, u8 p)
 	}
 	switch (step)
 	{
-	case NOMREQ7(1, IR_ADDR)
+	case NOMREQ6(1, IR_ADDR)
+		[[fallthrough]];
+	case NOMREQ_T(7, IR_ADDR)
 		[[fallthrough]];
 	case 8:
 	{
@@ -1331,7 +1355,9 @@ Z80_INLINE bool z80_device::adc_sbc_hl_rp(u8 op, u8 step_in, u8 p)
 	}
 	switch (step)
 	{
-	case NOMREQ7(1, IR_ADDR)
+	case NOMREQ6(1, IR_ADDR)
+		[[fallthrough]];
+	case NOMREQ_T(7, IR_ADDR)
 		[[fallthrough]];
 	case 8:
 	{
@@ -1376,7 +1402,7 @@ Z80_INLINE bool z80_device::ex_sp(u8 op, u8 step_in)
 	case 10:
 		R16(2).w = TDAT;
 		[[fallthrough]];
-	case NOMREQ2(11, SP)
+	case NOMREQ2_T(11, SP)
 		[[fallthrough]];
 	case 13:
 		WZ = TDAT;
@@ -1462,7 +1488,7 @@ Z80_INLINE bool z80_device::ldi(u8 op, u8 step_in)
 		[[fallthrough]];
 	case ACC(2, m_mreq_cycles, static_cast<Derived *>(this)->Derived::data_write(DE, TDAT8))
 		[[fallthrough]];
-	case NOMREQ2(3, DE)
+	case NOMREQ2_T(3, DE)
 		[[fallthrough]];
 	case 5:
 		HL += DEC ? -1 : 1;
@@ -1479,7 +1505,9 @@ Z80_INLINE bool z80_device::ldi(u8 op, u8 step_in)
 			return false;
 		if (BC != 0)
 		{
-			case NOMREQ5(6, DE)
+			case NOMREQ3(6, DE)
+				[[fallthrough]];
+			case NOMREQ2_T(9, DE)
 				[[fallthrough]];
 			case 11:
 				PC -= 2; WZ = PC + 1; m_f.yx_val = PC >> 8;
@@ -1537,7 +1565,9 @@ Z80_INLINE bool z80_device::cpi(u8 op, u8 step_in)
 	{
 	case ACC(1, m_mreq_cycles, TDAT8 = static_cast<Derived *>(this)->Derived::data_read(HL))
 		[[fallthrough]];
-	case NOMREQ5(2, HL)
+	case NOMREQ3(2, HL)
+		[[fallthrough]];
+	case NOMREQ2_T(5, HL)
 		[[fallthrough]];
 	case 7:
 		WZ += DEC ? -1 : 1;
@@ -1559,7 +1589,9 @@ Z80_INLINE bool z80_device::cpi(u8 op, u8 step_in)
 			return false;
 		if (BC != 0 && !m_f.z())
 		{
-			case NOMREQ5(8, HL)
+			case NOMREQ3(8, HL)
+				[[fallthrough]];
+			case NOMREQ2_T(11, HL)
 				[[fallthrough]];
 			case 13:
 				PC -= 2; WZ = PC + 1; m_f.yx_val = PC >> 8;
@@ -1612,7 +1644,7 @@ Z80_INLINE bool z80_device::ini(u8 op, u8 step_in)
 	}
 	switch (step)
 	{
-	case NOMREQ(1, IR_ADDR)
+	case NOMREQ_T(1, IR_ADDR)
 		[[fallthrough]];
 	case ACC(2, m_iorq_cycles, TDAT8 = m_io.read_interruptible(BC))
 		[[fallthrough]];
@@ -1638,7 +1670,9 @@ Z80_INLINE bool z80_device::ini(u8 op, u8 step_in)
 			return false;
 		if (B != 0)
 		{
-			case NOMREQ5(6, HL)
+			case NOMREQ3(6, HL)
+				[[fallthrough]];
+			case NOMREQ2_T(9, HL)
 				[[fallthrough]];
 			case 11:
 				PC -= 2; block_io_interrupted_flags();
@@ -1696,7 +1730,7 @@ Z80_INLINE bool z80_device::outi(u8 op, u8 step_in)
 	}
 	switch (step)
 	{
-	case NOMREQ(1, IR_ADDR)
+	case NOMREQ_T(1, IR_ADDR)
 		[[fallthrough]];
 	case ACC(2, m_mreq_cycles, TDAT8 = static_cast<Derived *>(this)->Derived::data_read(HL))
 		[[fallthrough]];
@@ -1722,7 +1756,9 @@ Z80_INLINE bool z80_device::outi(u8 op, u8 step_in)
 			return false;
 		if (B != 0)
 		{
-			case NOMREQ5(6, BC)
+			case NOMREQ3(6, BC)
+				[[fallthrough]];
+			case NOMREQ2_T(9, BC)
 				[[fallthrough]];
 			case 11:
 				PC -= 2; block_io_interrupted_flags();
@@ -1825,7 +1861,7 @@ Z80_INLINE bool z80_device::decode_op(u8 op, u8 step_in)
 	case 0x03: case 0x13: case 0x23: case 0x33: // INC rp
 		switch (step)
 		{
-		case NOMREQ2(1, IR_ADDR)
+		case NOMREQ2_T(1, IR_ADDR)
 			[[fallthrough]];
 		case 3:
 			R16(op_p()).w++;
@@ -1834,7 +1870,7 @@ Z80_INLINE bool z80_device::decode_op(u8 op, u8 step_in)
 	case 0x0b: case 0x1b: case 0x2b: case 0x3b: // DEC rp
 		switch (step)
 		{
-		case NOMREQ2(1, IR_ADDR)
+		case NOMREQ2_T(1, IR_ADDR)
 			[[fallthrough]];
 		case 3:
 			R16(op_p()).w--;
@@ -1854,7 +1890,7 @@ Z80_INLINE bool z80_device::decode_op(u8 op, u8 step_in)
 			{
 			case ACC(1, m_mreq_cycles, TDAT8 = static_cast<Derived *>(this)->Derived::data_read(HL))
 				[[fallthrough]];
-			case NOMREQ(2, HL)
+			case NOMREQ_T(2, HL)
 				[[fallthrough]];
 			case 3:
 				if (!(op & 1)) inc(TDAT8); else dec(TDAT8);
@@ -1870,7 +1906,7 @@ Z80_INLINE bool z80_device::decode_op(u8 op, u8 step_in)
 				[[fallthrough]];
 			case ACC(8, m_mreq_cycles, TDAT8 = static_cast<Derived *>(this)->Derived::data_read(m_ea))
 				[[fallthrough]];
-			case NOMREQ(9, m_ea)
+			case NOMREQ_T(9, m_ea)
 				[[fallthrough]];
 			case 10:
 				if (!(op & 1)) inc(TDAT8); else dec(TDAT8);
@@ -1908,7 +1944,7 @@ Z80_INLINE bool z80_device::decode_op(u8 op, u8 step_in)
 				[[fallthrough]];
 			case ARG8(4)
 				[[fallthrough]];
-			case NOMREQ2(6, PC - 1)
+			case NOMREQ2_T(6, PC - 1)
 				[[fallthrough]];
 			case ACC(8, m_mreq_cycles, static_cast<Derived *>(this)->Derived::data_write(m_ea, TDAT8))
 			}
@@ -2093,7 +2129,7 @@ Z80_INLINE bool z80_device::decode_op(u8 op, u8 step_in)
 	case 0xf9: // LD SP,HL/XY
 		switch (step)
 		{
-		case NOMREQ2(1, IR_ADDR)
+		case NOMREQ2_T(1, IR_ADDR)
 			[[fallthrough]];
 		case 3:
 			SP = R16(2).w;
@@ -2121,9 +2157,9 @@ Z80_INLINE bool z80_device::decode_op(u8 op, u8 step_in)
 		case ACC(3, m_mreq_cycles, TDAT8 = static_cast<Derived *>(this)->Derived::arg_read())
 			[[fallthrough]];
 		case 4:
-			PC++;
+			PC++; TURBO_DECODE(((m_xy & 3) == 1 ? 0xddcb00 : 0xfdcb00) | TDAT8);
 			[[fallthrough]];
-		case NOMREQ2(5, PC - 1)
+		case NOMREQ2_T(5, PC - 1)
 			[[fallthrough]];
 		case 7:
 			clear_xy(); return decode_xycb<Derived, false, NOMREQ_EN>(TDAT8, 1);
@@ -2261,7 +2297,7 @@ Z80_INLINE bool z80_device::decode_cb(u8 op, u8 step_in)
 		{
 		case ACC(1, m_mreq_cycles, TDAT8 = static_cast<Derived *>(this)->Derived::data_read(HL))
 			[[fallthrough]];
-		case NOMREQ(2, HL)
+		case NOMREQ_T(2, HL)
 			[[fallthrough]];
 		case 3:
 			bit_hl(y, TDAT8);
@@ -2272,7 +2308,7 @@ Z80_INLINE bool z80_device::decode_cb(u8 op, u8 step_in)
 	{
 	case ACC(1, m_mreq_cycles, TDAT8 = static_cast<Derived *>(this)->Derived::data_read(HL))
 		[[fallthrough]];
-	case NOMREQ(2, HL)
+	case NOMREQ_T(2, HL)
 		[[fallthrough]];
 	case 3:
 		TDAT8 = (x == 0) ? rot<Derived>(y, TDAT8) : (x == 2) ? (TDAT8 & ~(1 << y)) : (TDAT8 | (1 << y));
@@ -2309,7 +2345,7 @@ Z80_INLINE bool z80_device::decode_xycb(u8 op, u8 step_in)
 	{
 	case ACC(1, m_mreq_cycles, TDAT8 = static_cast<Derived *>(this)->Derived::data_read(m_ea))
 		[[fallthrough]];
-	case NOMREQ(2, m_ea)
+	case NOMREQ_T(2, m_ea)
 		[[fallthrough]];
 	case 3:
 		if (x == 1) // BIT b,(XY+d)
@@ -2432,7 +2468,7 @@ Z80_INLINE bool z80_device::decode_ed(u8 op, u8 step_in)
 				}
 				switch (step)
 				{
-				case NOMREQ(1, IR_ADDR)
+				case NOMREQ_T(1, IR_ADDR)
 					[[fallthrough]];
 				case 2:
 					if (y == 0) I = A; else { R = A; R2 = A & 0x80; }
@@ -2457,7 +2493,7 @@ Z80_INLINE bool z80_device::decode_ed(u8 op, u8 step_in)
 				}
 				switch (step)
 				{
-				case NOMREQ(1, IR_ADDR)
+				case NOMREQ_T(1, IR_ADDR)
 					[[fallthrough]];
 				case 2:
 					A = (y == 2) ? I : ((R & 0x7f) | R2);
@@ -2483,7 +2519,9 @@ Z80_INLINE bool z80_device::decode_ed(u8 op, u8 step_in)
 				case 2:
 					WZ = HL + 1;
 					[[fallthrough]];
-				case NOMREQ4(3, HL)
+				case NOMREQ3(3, HL)
+					[[fallthrough]];
+				case NOMREQ_T(6, HL)
 					[[fallthrough]];
 				case 7:
 					TDAT_H = TDAT8;

@@ -109,6 +109,7 @@ protected:
 	static constexpr bool HAS_NSC800_IRQ = false;
 	static constexpr bool HAS_T6A84 = false;
 	static constexpr bool HAS_CUSTOM_STACK = false;
+	static constexpr bool HAS_TURBO = false;
 
 	enum : u8
 	{
@@ -173,6 +174,8 @@ protected:
 	template <bool REENTER> Z80_INLINE bool retn_ext(u8 op, u8 step) { return false; }
 	template <bool REENTER> Z80_INLINE bool take_nsc800_irq(u8 step) { return false; }
 	Z80_INLINE u8 rot_sll(u8 value) { return value; }
+	void turbo_decode(u32 opcode) {}
+	bool turbo_op() const { return false; }
 	void paged_jump() {}
 	void paged_reti() {}
 	void paged_irqfetch() {}

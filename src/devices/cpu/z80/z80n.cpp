@@ -11,6 +11,9 @@
 #include "z80ndasm.h"
 #include "z80.ipp"
 
+#include <algorithm>
+#include <iterator>
+
 DEFINE_DEVICE_TYPE(Z80N, z80n_device, "z80n", "Z80N")
 
 std::unique_ptr<util::disasm_interface> z80n_device::create_disassembler()
@@ -26,7 +29,68 @@ z80n_device::z80n_device(const machine_config &mconfig, const char *tag, device_
 	, m_stackless(false)
 	, m_stackless_retn_en(false)
 	, m_core_30303(false)
+	, m_turbo(false)
+	, m_turbo_op(false)
 {
+}
+
+// Opcodes that turbo mode shortens: prefix bytes, then the opcode.
+// DD CB d op is 0xddcbNN. Sorted, for binary search. Every other opcode
+// keeps standard timing in turbo mode.
+static constexpr u32 TURBO_OPCODES[] =
+{
+	0x0010, // DJNZ e
+	0x0018, // JR e
+	0x0019, // ADD HL,DE
+	0x0023, // INC HL
+	0x002b, // DEC HL
+	0x0034, // INC (HL)
+	0x00cd, // CALL nn
+	0x00e3, // EX (SP),HL
+	0x00f9, // LD SP,HL
+	0xcb06, // RLC (HL)
+	0xcb3e, // SRL (HL)
+	0xcb46, // BIT 0,(HL)
+	0xcbc6, // SET 0,(HL)
+	0xdd19, // ADD IX,DE
+	0xdd23, // INC IX
+	0xdd34, // INC (IX+d)
+	0xdd36, // LD (IX+d),n
+	0xdd77, // LD (IX+d),A
+	0xdd7e, // LD A,(IX+d)
+	0xdd86, // ADD A,(IX+d)
+	0xdde3, // EX (SP),IX
+	0xddf9, // LD SP,IX
+	0xed47, // LD I,A
+	0xed52, // SBC HL,DE
+	0xed57, // LD A,I
+	0xed5a, // ADC HL,DE
+	0xed5f, // LD A,R
+	0xed67, // RRD
+	0xed6f, // RLD
+	0xed90, // OUTINB
+	0xeda0, // LDI
+	0xeda1, // CPI
+	0xeda2, // INI
+	0xeda3, // OUTI
+	0xeda4, // LDIX
+	0xeda8, // LDD
+	0xedac, // LDDX
+	0xedb0, // LDIR
+	0xedb1, // CPIR
+	0xedb2, // INIR
+	0xedb3, // OTIR
+	0xedb4, // LDIRX
+	0xedb8, // LDDR
+	0xedbc, // LDDRX
+	0xddcb06, // RLC (IX+d)
+	0xddcb46, // BIT 0,(IX+d)
+	0xddcbc6, // SET 0,(IX+d)
+};
+
+bool z80n_device::turbo_opcode(u32 opcode)
+{
+	return std::binary_search(std::begin(TURBO_OPCODES), std::end(TURBO_OPCODES), opcode);
 }
 
 void z80n_device::nmi_stackless_w(bool data)
@@ -321,8 +385,10 @@ Z80_INLINE bool z80n_device::decode_ed_ext(u8 op, u8 step_in)
 			[[fallthrough]];
 		case 3:
 			HL++;
-			[[fallthrough]];
-		case TICK(4, 1)
+			if (!m_turbo_op)
+			{
+				TICK_STEP(1, 4)
+			}
 		}
 		return false;
 
@@ -403,20 +469,35 @@ Z80_INLINE bool z80n_device::decode_ed_ext(u8 op, u8 step_in)
 		case 2:
 			if (TDAT8 != A)
 			{
-				case ACC(3, m_mreq_cycles, Derived::data_write(DE, TDAT8))
+				ACC_STEP(2, m_mreq_cycles, Derived::data_write(DE, TDAT8))
+			}
+			else
+			{
+				// the skipped write keeps its cycles
+				TICK_STEP(m_mreq_cycles, 3)
 			}
 			[[fallthrough]];
-		case TICK(4, 2)
+		case 3:
+			if (!m_turbo_op)
+			{
+				TICK_STEP(2, 4)
+			}
 			[[fallthrough]];
-		case 5:
+		case 4:
 			HL += (op & 0x08) ? -1 : 1;
 			DE++;
 			BC--;
 			if ((op & 0x10) && BC != 0)
 			{
-				case TICK(6, 5)
-					[[fallthrough]];
-			case 7:
+				TICK_STEP(3, 5)
+				[[fallthrough]];
+			case 5:
+				if (!m_turbo_op)
+				{
+					TICK_STEP(2, 6)
+				}
+				[[fallthrough]];
+			case 6:
 				PC -= 2;
 			}
 		}
@@ -442,8 +523,15 @@ Z80_INLINE bool z80n_device::decode_ed_ext(u8 op, u8 step_in)
 		case 2:
 			if (TDAT8 != A)
 			{
-				case ACC(3, m_mreq_cycles, Derived::data_write(DE, TDAT8))
+				ACC_STEP(2, m_mreq_cycles, Derived::data_write(DE, TDAT8))
 			}
+			else
+			{
+				// the skipped write keeps its cycles
+				TICK_STEP(m_mreq_cycles, 3)
+			}
+			[[fallthrough]];
+		case TICK(3, 2)
 			[[fallthrough]];
 		case 4:
 			DE++;
@@ -470,5 +558,7 @@ void z80n_device::device_start()
 	save_item(NAME(m_stackless));
 	save_item(NAME(m_stackless_retn_en));
 	save_item(NAME(m_core_30303));
+	save_item(NAME(m_turbo));
+	save_item(NAME(m_turbo_op));
 	init_exec_fn<z80n_device>();
 }
