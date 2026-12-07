@@ -366,13 +366,19 @@ Z80_INLINE bool z80n_device::decode_ed_ext(u8 op, u8 step_in)
 		case ARG8(1)
 			[[fallthrough]];
 		case 3:
-			TDAT_H = TDAT_L;
+			SP--;
 			[[fallthrough]];
-		case ARG8(4)
+		case ACC(4, m_mreq_cycles, write_stack<Derived>(SP, TDAT8))
 			[[fallthrough]];
-		case PUSH(6, TDAT)
+		case ARG8(5)
 			[[fallthrough]];
-		case TICK(11, 3)
+		case 7:
+			SP--;
+			[[fallthrough]];
+		case ACC(8, m_mreq_cycles, write_stack<Derived>(SP, TDAT8))
+			[[fallthrough]];
+		// the low byte is read again
+		case ACC(9, m_mreq_cycles, Derived::data_read(u16(PC - 1)))
 		}
 		return false;
 
@@ -398,7 +404,10 @@ Z80_INLINE bool z80n_device::decode_ed_ext(u8 op, u8 step_in)
 		case ARG16(1, TDAT)
 			m_out_nextreg_cb(TDAT_L, TDAT_H);
 			[[fallthrough]];
-		case TICK(5, 6)
+		// the value byte is read twice more
+		case ACC(5, m_mreq_cycles, Derived::data_read(u16(PC - 1)))
+			[[fallthrough]];
+		case ACC(6, m_mreq_cycles, Derived::data_read(u16(PC - 1)))
 		}
 		return false;
 
@@ -408,7 +417,10 @@ Z80_INLINE bool z80n_device::decode_ed_ext(u8 op, u8 step_in)
 		case ARG8(1)
 			m_out_nextreg_cb(TDAT8, A);
 			[[fallthrough]];
-		case TICK(3, 3)
+		// the register byte is read twice more
+		case ACC(3, m_mreq_cycles, Derived::data_read(u16(PC - 1)))
+			[[fallthrough]];
+		case ACC(4, m_mreq_cycles, Derived::data_read(u16(PC - 1)))
 		}
 		return false;
 
@@ -473,8 +485,8 @@ Z80_INLINE bool z80n_device::decode_ed_ext(u8 op, u8 step_in)
 			}
 			else
 			{
-				// the skipped write keeps its cycles
-				TICK_STEP(m_mreq_cycles, 3)
+				// the skipped write reads (DE)
+				ACC_STEP(2, m_mreq_cycles, Derived::data_read(DE))
 			}
 			[[fallthrough]];
 		case 3:
@@ -527,8 +539,8 @@ Z80_INLINE bool z80n_device::decode_ed_ext(u8 op, u8 step_in)
 			}
 			else
 			{
-				// the skipped write keeps its cycles
-				TICK_STEP(m_mreq_cycles, 3)
+				// the skipped write reads (DE)
+				ACC_STEP(2, m_mreq_cycles, Derived::data_read(DE))
 			}
 			[[fallthrough]];
 		case TICK(3, 2)

@@ -297,6 +297,7 @@ private:
 	bool core_30303() const { return system_bios() >= m_bios_30303; }
 	u8 g_version() const { return core_30303() ? 0x33 : 0x32; } // 3.03 : 3.02
 	u8 g_sub_version() const { return core_30303() ? 0x03 : 0x04; }
+	bool mem_read_wait(offs_t offset);
 	bool machine_type_48() const { return m_nr_03_machine_type == 0 || m_nr_03_machine_type == 1; }
 	bool machine_type_128() const { return m_nr_03_machine_type == 2 || m_nr_03_machine_type == 4; }
 	bool machine_type_p3() const { return !machine_type_48() && !machine_type_128(); }
@@ -483,6 +484,7 @@ private:
 	rectangle m_clip320x256;
 	int m_video_output_hdmi = -1;
 	int m_page_shadow[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+	bool m_mem_wait[8] = {true, true, true, true, true, true, true, true}; // reads in this slot wait at 28MHz
 	bool m_bootrom_en;
 	u8 m_port_ff_data;
 	bool m_port_1ffd_special_old;
@@ -816,6 +818,7 @@ void specnext_state::bank_update(u8 bank)
 	const bool is_rom = (bank >> 1) == 0;
 	if (m_bootrom_en && is_rom)
 	{
+		m_mem_wait[bank] = true;
 		m_bank_boot_rom->set_entry(m_nr_10_coreid > 0 ? 1 : 0);
 		return views[bank].get().select(2);
 	}
@@ -1012,6 +1015,8 @@ void specnext_state::bank_update(u8 bank)
 		}
 		else // read cycle
 		{
+			m_mem_wait[bank] = sram_active || sram_bank5; // no wait for page 14 or unmapped pages
+
 			if (sram_A21_A13 < m_ram_pages)
 			{
 				if (!sram_active && !sram_mem_hide_n && (sram_bank5 || sram_bank7))
@@ -3742,6 +3747,12 @@ void specnext_state::leave_nmi(int state)
 	m_maincpu->set_input_line(INPUT_LINE_NMI, CLEAR_LINE);
 }
 
+// At 28MHz, cores before 3.03.03 add a wait state to every memory read from SRAM or bank 5
+bool specnext_state::mem_read_wait(offs_t offset)
+{
+	return !machine().side_effects_disabled() && (m_nr_07_cpu_speed == 0b11) && !core_30303() && m_mem_wait[offset >> 13];
+}
+
 u8 specnext_state::do_m1(offs_t offset)
 {
 	u8 bank = offset >> 13;
@@ -3791,7 +3802,7 @@ void specnext_state::map_fetch(address_map &map)
 				m_divmmc_delayed_check = 0;
 
 				// do_m1 performs read from m_program with waits, we need to take it back
-				if ((m_nr_07_cpu_speed == 0b11) && !core_30303())
+				if (mem_read_wait(offset))
 				{
 					m_maincpu->adjust_icount(1);
 				}
@@ -4360,6 +4371,7 @@ void specnext_state::machine_start()
 
 	// Save
 	save_item(NAME(m_page_shadow));
+	save_item(NAME(m_mem_wait));
 	save_item(NAME(m_bootrom_en));
 	save_item(NAME(m_video_test_pattern_active));
 	save_item(NAME(m_port_ff_data));
@@ -5067,8 +5079,7 @@ void specnext_state::video_start()
 	});
 	prg.install_read_tap(0x0000, 0xffff, "mem_wait_r", [this](offs_t offset, u8 &data, u8 mem_mask)
 	{
-		// At 28MHz, cores before 3.03.03 add a wait state to every opcode fetch and memory read
-		if (!machine().side_effects_disabled() && (m_nr_07_cpu_speed == 0b11) && !core_30303())
+		if (mem_read_wait(offset))
 		{
 			m_maincpu->adjust_icount(-1);
 		}
