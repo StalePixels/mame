@@ -153,8 +153,8 @@ public:
 
 	// The emulation lock.  The emulation thread holds it while it runs a
 	// timeslice or a save or load, and lets go of it while the throttle
-	// sleeps.  A thread of an emulator linked into the process (Pinesy's
-	// QEMU) takes it to see and change the machine between timeslices.
+	// sleeps.  A thread that serves another emulator (Pinesy's Pi) takes
+	// it to see and change the machine between timeslices.
 	// The holder must never wait for the emulation thread.
 	template <typename Rep, typename Period>
 	std::unique_lock<std::timed_mutex> emulation_lock_for(std::chrono::duration<Rep, Period> const &timeout)

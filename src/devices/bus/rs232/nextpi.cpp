@@ -4,11 +4,12 @@
 
     Raspberry Pi Zero running NextPi, on the Spectrum Next's Pi UART
 
-    The Pi is QEMU's raspi0 machine, linked into this binary and run on a
-    thread of its own.  Its PL011 UART (ttyAMA0) is one end of a socket
-    pair; this card is the other.  The kernel, initramfs, device tree and
-    command line come from the SD image's boot partition, named by its
-    config.txt as the Pi firmware reads it for a Pi Zero.
+    The Pi is QEMU's raspi0 machine, run in a child process through the
+    Pi link in the pinesy repo (engine/pi/pinesy_pi.h).  Its PL011 UART
+    (ttyAMA0) is one end of a socket pair; this card is the other.  The
+    kernel, initramfs, device tree and command line come from the SD
+    image's boot partition, named by its config.txt as the Pi firmware
+    reads it for a Pi Zero.
 
     Like the Pi firmware, the card applies the dtoverlay and dtparam lines
     of config.txt to the base device tree before the kernel starts, with
@@ -23,19 +24,20 @@
     emulated.
 
     The Pi's SPI0 chip select 0 (/dev/spidev0.0) goes to the host
-    through device_pi_spi_interface.  QEMU gives the card each batch of
-    bytes on its own thread; the card passes it to the host there, and
-    answers QEMU before it returns, so the Pi never waits for the
-    emulation thread.
+    through device_pi_spi_interface.  The link gives the card each batch
+    of bytes on the link's thread; the card passes it to the host there,
+    and the link sends the answer back to QEMU, so the Pi never waits for
+    the emulation thread.
 
     With -pi_gdb_port, an option that Pinesy's OSD adds, QEMU's own GDB
     stub listens on that port at -debugger_host.  With -pi_gdb_wait, the
     Pi waits at its first instruction (QEMU -S) until a GDB client or
     Pinesy continues it.
 
-    QEMU can only be started once per process.  It keeps running through
-    hard resets and stops when the process exits.  Pi state is not part
-    of save states.
+    Each load of an image starts a new Pi, which boots from that image.
+    The Pi stops when the image unloads, except for the unload of a hard
+    reset: the Pi keeps running through hard resets.  Pi state is not
+    part of save states.
 
 ***************************************************************************/
 
@@ -44,8 +46,9 @@
 
 #if !defined(_WIN32)
 
-// QEMU is the qemu submodule next to this MAME tree in the pinesy repo.
-#include "../../../../../qemu/include/pinesy/bridge.h"
+// The Pi link is in the engine folder next to this MAME tree in the
+// pinesy repo.
+#include "../../../../../engine/pi/pinesy_pi.h"
 
 // The dtoverlay library is the rpi-utils submodule in the pinesy repo.
 // libfdt comes with QEMU.
@@ -63,8 +66,6 @@ extern "C" {
 #include "strformat.h"
 
 #include <algorithm>
-#include <array>
-#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cstdarg>
@@ -76,10 +77,8 @@ extern "C" {
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <thread>
 #include <vector>
 
-#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -90,106 +89,13 @@ namespace {
 
 constexpr unsigned IN_HIGH_WATER = 4096;
 
-// I2S frames between QEMU's thread and the emulation: a power of 2
-constexpr u32 I2S_RING = 1 << 14;
-
-// Most bytes QEMU gives in one SPI transfer call (include/pinesy/bridge.h)
-constexpr u32 SPI_BATCH_MAX = 64;
-
-class nextpi_device;
-
-class nextpi_qemu
-{
-public:
-	~nextpi_qemu()
-	{
-		if (m_thread.joinable())
-		{
-			if (!m_done)
-				pinesy_bridge_request_stop();
-			m_thread.join();
-		}
-		else if (m_qemu_fd >= 0)
-		{
-			::close(m_qemu_fd);
-		}
-		if (m_fd >= 0)
-			::close(m_fd);
-		if (!m_folder.empty())
-		{
-			std::error_code ec;
-			std::filesystem::remove_all(m_folder, ec);
-		}
-	}
-
-	bool started() const { return m_thread.joinable(); }
-	std::string const &image() const { return m_image; }
-	int fd() const { return m_fd; }
-	std::vector<std::string> const &args() const { return m_args; }
-
-	// gdb is QEMU's -gdb device, empty for no GDB stub; gdb_wait holds the
-	// Pi at its first instruction until it is continued
-	std::string start(std::string const &image, std::vector<u8> const &kernel, std::vector<u8> const &initrd, std::vector<u8> const &dtb, std::vector<u8> const &cmdline, std::string const &gdb, bool gdb_wait);
-
-	// I2S frames from the Pi, for the emulation thread
-	double i2s_rate() const { return m_i2s_rate.load(std::memory_order_relaxed); }
-	u32 i2s_fill() const { return m_i2s_head.load(std::memory_order_acquire) - m_i2s_tail.load(std::memory_order_relaxed); }
-	std::array<s32, 2> i2s_pop()
-	{
-		u32 const tail = m_i2s_tail.load(std::memory_order_relaxed);
-		std::array<s32, 2> const frame = m_i2s_ring[tail & (I2S_RING - 1)];
-		m_i2s_tail.store(tail + 1, std::memory_order_release);
-		return frame;
-	}
-	void i2s_skip(u32 frames) { m_i2s_tail.fetch_add(frames, std::memory_order_release); }
-
-	// The card that answers SPI.  Detaching waits until QEMU's thread has
-	// left the card, so the card can go away afterwards.
-	void spi_attach(nextpi_device *device) { m_spi_device.store(device); }
-	void spi_detach()
-	{
-		m_spi_device.store(nullptr);
-		while (m_spi_busy.load())
-			std::this_thread::yield();
-	}
-
-private:
-	// QEMU's main loop thread, with QEMU's lock held.  A full ring drops
-	// the frame: the emulation has stopped taking them.
-	static void i2s_tx(void *opaque, int32_t const sample[2], PinesyI2SFormat const *format)
-	{
-		nextpi_qemu &qemu = *reinterpret_cast<nextpi_qemu *>(opaque);
-		qemu.m_i2s_rate.store(format->frame_rate, std::memory_order_relaxed);
-		u32 const head = qemu.m_i2s_head.load(std::memory_order_relaxed);
-		if ((head - qemu.m_i2s_tail.load(std::memory_order_acquire)) >= I2S_RING)
-			return;
-		qemu.m_i2s_ring[head & (I2S_RING - 1)] = { sample[0], sample[1] };
-		qemu.m_i2s_head.store(head + 1, std::memory_order_release);
-	}
-
-	// QEMU's thread, with QEMU's lock held
-	static void spi_select(void *opaque, bool selected);
-	static void spi_transfer(void *opaque, uint8_t const *mosi, uint32_t length);
-
-	std::atomic<nextpi_device *> m_spi_device = nullptr;
-	std::atomic<int> m_spi_busy = 0;
-
-	std::array<std::array<s32, 2>, I2S_RING> m_i2s_ring;
-	std::atomic<u32> m_i2s_head = 0;
-	std::atomic<u32> m_i2s_tail = 0;
-	std::atomic<double> m_i2s_rate = 0.0;
-
-	std::thread m_thread;
-	std::atomic<bool> m_done = false;
-	std::string m_image;
-	std::filesystem::path m_folder;
-	std::vector<std::string> m_args;
-	std::vector<char *> m_argv;
-	int m_fd = -1;
-	int m_qemu_fd = -1;
-};
-
-nextpi_qemu s_qemu;
+// The Pi can exit while the card writes to its UART; that write must not
+// raise SIGPIPE
+#if defined(MSG_NOSIGNAL)
+constexpr int UART_SEND_FLAGS = MSG_NOSIGNAL;
+#else
+constexpr int UART_SEND_FLAGS = 0; // the link sets SO_NOSIGPIPE
+#endif
 
 
 bool write_file(std::filesystem::path const &path, std::vector<u8> const &data)
@@ -558,36 +464,32 @@ std::string gdb_port_check(char const *host, int port)
 }
 
 
-std::string nextpi_qemu::start(std::string const &image, std::vector<u8> const &kernel, std::vector<u8> const &initrd, std::vector<u8> const &dtb, std::vector<u8> const &cmdline, std::string const &gdb, bool gdb_wait)
+// Writes the boot files to a folder of their own and starts the Pi with
+// them.  gdb is QEMU's -gdb device, empty for no GDB stub; gdb_wait holds
+// the Pi at its first instruction until it is continued.
+std::string start_pi(std::string const &image, std::vector<u8> const &kernel, std::vector<u8> const &initrd, std::vector<u8> const &dtb, std::vector<u8> const &cmdline, std::string const &gdb, bool gdb_wait, std::vector<std::string> &args)
 {
+	// the Pi that runs, if any, has its files in the same folder, which
+	// stopping it removes
+	pinesy_pi_stop();
+
 	std::error_code ec;
 	std::filesystem::path const folder = std::filesystem::temp_directory_path(ec) / util::string_format("pinesy-pi-%d", int(::getpid()));
 	if (ec || (!std::filesystem::create_directories(folder, ec) && ec))
 		return "cannot create the temporary folder for the Pi boot files";
-	m_folder = folder;
 
-	if (!write_file(folder / "kernel.img", kernel) || !write_file(folder / "cmdline.txt", cmdline))
+	if (!write_file(folder / "kernel.img", kernel) || !write_file(folder / "cmdline.txt", cmdline)
+			|| (!dtb.empty() && !write_file(folder / "bcm2708-rpi-zero.dtb", dtb))
+			|| (!initrd.empty() && !write_file(folder / "initrd.img", initrd)))
+	{
+		std::filesystem::remove_all(folder, ec);
 		return util::string_format("cannot write the Pi boot files to %s", folder.string());
-	if (!dtb.empty() && !write_file(folder / "bcm2708-rpi-zero.dtb", dtb))
-		return util::string_format("cannot write the Pi boot files to %s", folder.string());
-	if (!initrd.empty() && !write_file(folder / "initrd.img", initrd))
-		return util::string_format("cannot write the Pi boot files to %s", folder.string());
+	}
 
 	std::string append(cmdline.begin(), cmdline.end());
 	auto const first = append.find_first_not_of(" \t\r\n");
 	auto const last = append.find_last_not_of(" \t\r\n");
 	append = (first == std::string::npos) ? std::string() : append.substr(first, last - first + 1);
-
-	int fds[2];
-	if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) < 0)
-		return "cannot create the socket pair for the Pi UART";
-	m_fd = fds[0];
-	m_qemu_fd = fds[1];
-	::fcntl(m_fd, F_SETFL, ::fcntl(m_fd, F_GETFL) | O_NONBLOCK);
-#if defined(SO_NOSIGPIPE)
-	int const one = 1;
-	::setsockopt(m_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
 
 	// -drive takes key=value options, where a comma is written twice
 	std::string drive_file;
@@ -598,8 +500,7 @@ std::string nextpi_qemu::start(std::string const &image, std::vector<u8> const &
 			drive_file += c;
 	}
 
-	m_image = image;
-	m_args = {
+	args = {
 			"pinesy-qemu",
 			"-M", "raspi0",
 			"-nodefaults",
@@ -607,40 +508,28 @@ std::string nextpi_qemu::start(std::string const &image, std::vector<u8> const &
 			"-kernel", (folder / "kernel.img").string(),
 			"-append", append,
 			"-drive", "if=sd,format=raw,file=" + drive_file,
-			"-chardev", util::string_format("socket,id=pi0,fd=%d", m_qemu_fd),
+			"-chardev", util::string_format("socket,id=pi0,fd=%d", PINESY_PI_UART_FD),
 			"-serial", "chardev:pi0" };
 	if (!initrd.empty())
 	{
-		m_args.emplace_back("-initrd");
-		m_args.emplace_back((folder / "initrd.img").string());
+		args.emplace_back("-initrd");
+		args.emplace_back((folder / "initrd.img").string());
 	}
 	if (!dtb.empty())
 	{
-		m_args.emplace_back("-dtb");
-		m_args.emplace_back((folder / "bcm2708-rpi-zero.dtb").string());
+		args.emplace_back("-dtb");
+		args.emplace_back((folder / "bcm2708-rpi-zero.dtb").string());
 	}
 	if (!gdb.empty())
 	{
-		m_args.emplace_back("-gdb");
-		m_args.emplace_back(gdb);
+		args.emplace_back("-gdb");
+		args.emplace_back(gdb);
 	}
 	if (gdb_wait)
-		m_args.emplace_back("-S");
-	for (std::string &arg : m_args)
-		m_argv.push_back(arg.data());
-	m_argv.push_back(nullptr);
+		args.emplace_back("-S");
 
-	m_thread = std::thread(
-			[this] ()
-			{
-				PinesyI2SHandlers const handlers = { &nextpi_qemu::i2s_tx, nullptr };
-				pinesy_bridge_set_i2s(&handlers, this);
-				PinesySPIHandlers const spi_handlers = { &nextpi_qemu::spi_select, &nextpi_qemu::spi_transfer };
-				pinesy_bridge_set_spi(&spi_handlers, this);
-				pinesy_bridge_run(int(m_argv.size() - 1), m_argv.data());
-				m_done = true;
-			});
-	return std::string();
+	// the link removes the folder when the Pi stops
+	return pinesy_pi_start(image, folder, args);
 }
 
 
@@ -653,16 +542,18 @@ public:
 
 	void update_serial(int state);
 
-	// QEMU's thread
-	void spi_select(bool selected)
+	// The link's thread
+	static void spi_select(void *opaque, bool selected)
 	{
-		if (!m_spi_select.isnull())
-			m_spi_select(selected ? 1 : 0);
+		nextpi_device &device = *reinterpret_cast<nextpi_device *>(opaque);
+		if (!device.m_spi_select.isnull())
+			device.m_spi_select(selected ? 1 : 0);
 	}
-	void spi_transfer(u8 const *mosi, u8 *miso, u32 length)
+	static void spi_transfer(void *opaque, u8 const *mosi, u8 *miso, u32 length)
 	{
-		if (!m_spi_transfer.isnull())
-			m_spi_transfer(mosi, miso, length);
+		nextpi_device &device = *reinterpret_cast<nextpi_device *>(opaque);
+		if (!device.m_spi_transfer.isnull())
+			device.m_spi_transfer(mosi, miso, length);
 	}
 
 	// device_image_interface
@@ -693,6 +584,7 @@ private:
 	void i2s_poll();
 
 	required_ioport m_baud_config;
+	pinesy_pi_spi const m_spi;
 	emu_timer *m_poll_timer;
 	emu_timer *m_i2s_timer;
 	double m_i2s_rate;
@@ -714,6 +606,7 @@ nextpi_device::nextpi_device(machine_config const &mconfig, char const *tag, dev
 	, device_pi_i2s_interface(mconfig, *this)
 	, device_pi_spi_interface(mconfig, *this)
 	, m_baud_config(*this, "RS232_BAUD")
+	, m_spi{ &nextpi_device::spi_select, &nextpi_device::spi_transfer, this }
 	, m_poll_timer(nullptr)
 	, m_i2s_timer(nullptr)
 	, m_i2s_rate(0.0)
@@ -752,41 +645,13 @@ void nextpi_device::device_reset()
 		m_poll_timer->adjust(attotime::from_msec(1), 0, attotime::from_msec(1));
 
 	// The host sets its SPI handlers when it starts, before the first reset
-	s_qemu.spi_attach(this);
+	pinesy_pi_spi_attach(&m_spi);
 }
 
 
 void nextpi_device::device_stop()
 {
-	s_qemu.spi_detach();
-}
-
-
-void nextpi_qemu::spi_select(void *opaque, bool selected)
-{
-	nextpi_qemu &qemu = *reinterpret_cast<nextpi_qemu *>(opaque);
-	qemu.m_spi_busy.fetch_add(1);
-	nextpi_device *const device = qemu.m_spi_device.load();
-	if (device)
-		device->spi_select(selected);
-	qemu.m_spi_busy.fetch_sub(1);
-}
-
-
-// The answer goes back before QEMU's register access returns.  With no
-// card, or a host without the SPI interface, MISO reads 0xff.
-void nextpi_qemu::spi_transfer(void *opaque, uint8_t const *mosi, uint32_t length)
-{
-	nextpi_qemu &qemu = *reinterpret_cast<nextpi_qemu *>(opaque);
-	std::array<u8, SPI_BATCH_MAX> miso;
-	miso.fill(0xff);
-	length = std::min<uint32_t>(length, SPI_BATCH_MAX);
-	qemu.m_spi_busy.fetch_add(1);
-	nextpi_device *const device = qemu.m_spi_device.load();
-	if (device)
-		device->spi_transfer(mosi, miso.data(), length);
-	qemu.m_spi_busy.fetch_sub(1);
-	pinesy_bridge_spi_reply(miso.data(), length);
+	pinesy_pi_spi_detach();
 }
 
 
@@ -819,7 +684,8 @@ std::pair<std::error_condition, std::string> nextpi_device::call_load()
 	if (ec)
 		return std::make_pair(image_error::UNSPECIFIED, "cannot find the absolute path of the SD image");
 
-	if (!s_qemu.started())
+	// After a hard reset the Pi that runs is the one for this image
+	if (pinesy_pi_image() != path)
 	{
 		u8 mbr[512];
 		auto const [err, actual] = util::read_at(*image, 0, mbr, sizeof(mbr));
@@ -881,21 +747,18 @@ std::pair<std::error_condition, std::string> nextpi_device::call_load()
 		}
 		gdb_wait = options.exists("pi_gdb_wait") && options.bool_value("pi_gdb_wait");
 
-		std::string const msg = s_qemu.start(path, kernel, initrd, dtb, cmdline, gdb, gdb_wait);
+		std::vector<std::string> args;
+		std::string const msg = start_pi(path, kernel, initrd, dtb, cmdline, gdb, gdb_wait, args);
 		if (!msg.empty())
 			return std::make_pair(image_error::UNSPECIFIED, msg);
 
 		std::string line;
-		for (std::string const &arg : s_qemu.args())
+		for (std::string const &arg : args)
 			line += " " + arg;
 		logerror("starting QEMU:%s\n", line);
 	}
-	else if (s_qemu.image() != path)
-	{
-		return std::make_pair(image_error::UNSUPPORTED, "restart Pinesy to change the Pi image");
-	}
 
-	m_fd = s_qemu.fd();
+	m_fd = pinesy_pi_uart();
 	m_in.clear();
 	m_out.clear();
 	m_poll_timer->adjust(attotime::from_msec(1), 0, attotime::from_msec(1));
@@ -905,6 +768,10 @@ std::pair<std::error_condition, std::string> nextpi_device::call_load()
 
 void nextpi_device::call_unload()
 {
+	// a hard reset loads the image again, and the Pi runs on
+	if (!machine().hard_reset_pending() || machine().exit_pending())
+		pinesy_pi_stop();
+
 	m_fd = -1;
 	m_in.clear();
 	m_out.clear();
@@ -922,7 +789,7 @@ TIMER_CALLBACK_MEMBER(nextpi_device::poll)
 	while (!m_out.empty())
 	{
 		u8 const byte = m_out.front();
-		if (::write(m_fd, &byte, 1) != 1)
+		if (::send(m_fd, &byte, 1, UART_SEND_FLAGS) != 1)
 			break;
 		m_out.pop_front();
 	}
@@ -957,11 +824,11 @@ constexpr u32 I2S_HIGH = 3;
 
 void nextpi_device::i2s_poll()
 {
-	double const rate = s_qemu.i2s_rate();
+	double const rate = pinesy_pi_i2s_rate();
 	if (rate <= 0.0)
 		return;
-	u32 const target = std::clamp<u32>(u32(rate * I2S_TARGET), 64, I2S_RING / 4);
-	u32 fill = s_qemu.i2s_fill();
+	u32 const target = std::clamp<u32>(u32(rate * I2S_TARGET), 64, PINESY_PI_I2S_RING / 4);
+	u32 fill = pinesy_pi_i2s_fill();
 
 	if ((m_i2s_rate == 0.0) || (rate != m_i2s_rate))
 	{
@@ -974,7 +841,7 @@ void nextpi_device::i2s_poll()
 
 	if (fill > (target * I2S_HIGH))
 	{
-		s_qemu.i2s_skip(fill - target);
+		pinesy_pi_i2s_skip(fill - target);
 		fill = target;
 		m_i2s_level = target;
 	}
@@ -987,16 +854,17 @@ void nextpi_device::i2s_poll()
 
 TIMER_CALLBACK_MEMBER(nextpi_device::i2s_frame)
 {
-	if (!s_qemu.i2s_fill())
+	if (!pinesy_pi_i2s_fill())
 	{
 		m_i2s_timer->adjust(attotime::never);
 		m_i2s_rate = 0.0;
 		return;
 	}
 
-	std::array<s32, 2> const frame = s_qemu.i2s_pop();
+	s32 left, right;
+	pinesy_pi_i2s_pop(left, right);
 	if (!m_i2s_frame.isnull())
-		m_i2s_frame(frame[0], frame[1]);
+		m_i2s_frame(left, right);
 }
 
 
@@ -1022,7 +890,7 @@ void nextpi_device::received_byte(u8 byte)
 	if (m_fd < 0)
 		return;
 
-	if (m_out.empty() && (::write(m_fd, &byte, 1) == 1))
+	if (m_out.empty() && (::send(m_fd, &byte, 1, UART_SEND_FLAGS) == 1))
 		return;
 	m_out.push_back(byte);
 }

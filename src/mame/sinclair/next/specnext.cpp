@@ -257,7 +257,7 @@ private:
 	void line_irq_adjust();
 	void irq_w(int state);
 	void pi_i2s_frame_w(s32 left, s32 right);
-	// Pi SPI slave: QEMU's thread
+	// Pi SPI slave: the Pi's thread
 	void pi_spi_select_w(int state);
 	void pi_spi_transfer(u8 const *mosi, u8 *miso, u32 length);
 	u8 pi_spi_byte(u8 mosi);
@@ -654,7 +654,7 @@ private:
 	bool m_pi_fe_ear;
 
 	// Pi SPI slave: the core's spi_slave and pi_debug_control_param.  The
-	// Pi clocks the slave, so its decoder runs on QEMU's thread, inside the
+	// Pi clocks the slave, so its decoder runs on the Pi's thread, inside the
 	// transfer call, and answers at once from the live machine.  Work that
 	// changes the machine goes through m_pi_spi_ring, and is made at once
 	// under the emulation lock (pi_spi_sync), or by pi_spi_poll if the lock
@@ -662,10 +662,10 @@ private:
 	bool m_pi_spi_fitted; // g_option(4)
 	bool m_pi_spi_host = false; // the rs232_rpi card has the SPI interface
 	emu_timer *m_pi_spi_timer = nullptr;
-	u8 *m_pi_ram = nullptr; // m_ram, for QEMU's thread
+	u8 *m_pi_ram = nullptr; // m_ram, for the Pi's thread
 	u32 m_pi_ram_size = 0;
 
-	// QEMU's thread only
+	// the Pi's thread only
 	u8 m_pi_spi_state = 0;
 	u8 m_pi_spi_cmd = 0xff; // r_is_cmd_*: low nibble of the command byte, 0xff for none
 	u32 m_pi_spi_a = 0; // u21
@@ -692,7 +692,7 @@ private:
 	std::mutex m_pi_spi_mutex;
 	std::condition_variable m_pi_spi_cv;
 
-	// emulation thread, or QEMU's thread with the emulation lock
+	// emulation thread, or the Pi's thread with the emulation lock
 	u8 m_pi_spi_nmi; // u2: SYSTEM NMI pulse, as the NMI buttons
 	bool m_pi_spi_nr_w;
 
@@ -1788,7 +1788,7 @@ u8 specnext_state::reg_r(offs_t nr_register)
 	return data;
 }
 
-// The NextReg read multiplexer.  The Pi's slave calls it on QEMU's thread,
+// The NextReg read multiplexer.  The Pi's slave calls it on the Pi's thread,
 // so it must change nothing.
 u8 specnext_state::nr_rd(offs_t nr_register)
 {
@@ -3240,7 +3240,7 @@ void specnext_state::nmi_rq()
 
 // Pi SPI slave: serial/spi_slave.vhd and device/pi_debug_control/
 // pi_debug_control_param.vhd in the FPGA source.  The functions down to
-// pi_spi_byte run on QEMU's thread.
+// pi_spi_byte run on the Pi's thread.
 //
 // Each byte is taken as the core takes it: at its start the slave loads
 // REG_DI onto MISO (tx_ack), and a read started then completes during the
@@ -3250,13 +3250,13 @@ void specnext_state::nmi_rq()
 // cycle, so no byte is late.
 //
 // Timing: the slave works outside the machine's clock domain. It runs on
-// QEMU's thread, not in emulated time: reads see the state wherever
+// the Pi's thread, not in emulated time: reads see the state wherever
 // emulation has reached, which is frozen at the end of the last frame while
 // MAME waits for real time, and memory writes land at no defined emulated
 // time. In the core, NextReg writes, register writes, SYSTEM commands and
 // CPU pause, resume and step act a few 28 MHz clocks after their byte,
 // before the next byte can start. Here they are made before the byte is
-// answered, on QEMU's thread under the emulation lock
+// answered, on the Pi's thread under the emulation lock
 // (running_machine::emulation_lock_for), at the emulation's last timeslice
 // boundary. While the machine is paused or the debugger has it stopped
 // they are queued for pi_spi_poll instead. The CPU answers a pause or a
@@ -3591,7 +3591,7 @@ TIMER_CALLBACK_MEMBER(specnext_state::pi_spi_poll)
 // Take what the slave has handed over, then follow its bus request.
 // bus_control is read first: everything the Pi sent before it is then in
 // the ring, so register writes land before a resume releases the CPU.
-// The emulation thread, or QEMU's thread with the emulation lock.
+// The emulation thread, or the Pi's thread with the emulation lock.
 void specnext_state::pi_spi_apply()
 {
 	const u8 bus = m_pi_spi_bus.load();
@@ -4347,14 +4347,14 @@ void specnext_state::machine_start()
 	m_pi_ram = m_ram->pointer();
 	m_pi_ram_size = m_ram->size();
 	m_pi_spi_timer = timer_alloc(FUNC(specnext_state::pi_spi_poll), this);
-	// QEMU's thread makes work under the emulation lock only while the
+	// The Pi's thread makes work under the emulation lock only while the
 	// machine runs: pi_spi_poll starts it, inside a timeslice.  Exit
-	// notifiers run before the devices stop, so QEMU's thread has let go
+	// notifiers run before the devices stop, so the Pi's thread has let go
 	// before the rs232_rpi card detaches.
 	machine().add_notifier(MACHINE_NOTIFY_PAUSE, machine_notify_delegate([this] () { pi_spi_live_w(false); }));
 	machine().add_notifier(MACHINE_NOTIFY_EXIT, machine_notify_delegate([this] ()
 	{
-		// wait for work QEMU's thread is making under the emulation lock
+		// wait for work the Pi's thread is making under the emulation lock
 		std::unique_lock<std::timed_mutex> lock;
 		if (!machine().emulation_hold().owns_lock())
 			lock = machine().emulation_lock_for(std::chrono::seconds(10));
