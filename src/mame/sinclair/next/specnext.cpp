@@ -224,6 +224,8 @@ protected:
 	template <u8 Uart> void txd_w(int state);
 	template <u8 Uart> void uart_rx_near_full_w(int state);
 	void rxd_w(int state);
+	void pi_rxd_w(int state);
+	void pi_uart_rx_update();
 	void palette_val_w(u8 nr_palette_priority, u16 nr_palette_value);
 	u8 port_ff_r();
 	void port_ff_w(u8 data);
@@ -648,6 +650,7 @@ private:
 	u8 m_nr_9a_pi_gpio_o;
 	u8 m_nr_9b_pi_gpio_o; // u4
 	u8 m_nr_a0_pi_peripheral_en;
+	int m_pi_uart_rxd = 1;
 	u8 m_nr_a2_pi_i2s_ctl;
 	u16 m_pi_i2s_audio_l; // u10, unsigned, silence 0x200
 	u16 m_pi_i2s_audio_r; // u10
@@ -1507,6 +1510,18 @@ void specnext_state::rxd_w(int state)
 {
 	if (m_nr_0b_joy_iomode_en && BIT(m_nr_0b_joy_iomode, 1))
 		m_uart[m_nr_0b_joy_iomode_0]->rx_w(state);
+}
+
+void specnext_state::pi_rxd_w(int state)
+{
+	m_pi_uart_rxd = state;
+	pi_uart_rx_update();
+}
+
+// zxnext.vhd: pi_uart_rx is idle unless NextReg 0xA0 bits 4 and 5 are set
+void specnext_state::pi_uart_rx_update()
+{
+	m_uart[1]->rx_w(((m_nr_a0_pi_peripheral_en & 0x30) == 0x30) ? m_pi_uart_rxd : 1);
 }
 
 void specnext_state::turbosound_address_w(u8 data)
@@ -2815,6 +2830,7 @@ void specnext_state::reg_w(offs_t nr_wr_reg, u8 nr_wr_dat)
 	case 0xa0:
 		m_nr_a0_pi_peripheral_en = nr_wr_dat;
 		pi_spi_pins_update();
+		pi_uart_rx_update();
 		break;
 	case 0xa2:
 		m_nr_a2_pi_i2s_ctl = nr_wr_dat;
@@ -4534,6 +4550,7 @@ void specnext_state::machine_start()
 	save_item(NAME(m_nr_9a_pi_gpio_o));
 	save_item(NAME(m_nr_9b_pi_gpio_o));
 	save_item(NAME(m_nr_a0_pi_peripheral_en));
+	save_item(NAME(m_pi_uart_rxd));
 	save_item(NAME(m_nr_a2_pi_i2s_ctl));
 	save_item(NAME(m_pi_i2s_audio_l));
 	save_item(NAME(m_pi_i2s_audio_r));
@@ -4989,6 +5006,7 @@ void specnext_state::machine_reset()
 	// the FPGA's power-on 0, so the slave is off.
 	m_nr_a0_pi_peripheral_en = hard ? 0x00 : (m_nr_a0_pi_peripheral_en & 0x02);
 	pi_spi_pins_update();
+	pi_uart_rx_update();
 
 	// The core reset resets the slave and ends a pause; status bit 7 shows it
 	m_pi_spi_bus.store(0b01);
@@ -5184,7 +5202,7 @@ void specnext_state::tbblue(machine_config &config)
 #else
 	rs232_port_device &rs232_rpi(RS232_PORT(config, "rs232_rpi", rs232_devices, nullptr));
 #endif
-	rs232_rpi.rxd_handler().set(m_uart[1], FUNC(specnext_uart_device::rx_w));
+	rs232_rpi.rxd_handler().set(FUNC(specnext_state::pi_rxd_w));
 	rs232_rpi.cts_handler().set(m_uart[1], FUNC(specnext_uart_device::cts_w));
 	rs232_rpi.set_option_device_input_defaults("null_modem", DEVICE_INPUT_DEFAULTS_NAME(rs232_baud));
 	rs232_rpi.set_option_device_input_defaults("pty", DEVICE_INPUT_DEFAULTS_NAME(rs232_baud));

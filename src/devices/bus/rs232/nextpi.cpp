@@ -657,6 +657,8 @@ void nextpi_device::device_stop()
 
 void nextpi_device::update_serial(int state)
 {
+	// set_rate drops the byte being sent; drop the queue too, or sending never restarts
+	clear_fifo();
 	set_data_frame(1, 8, PARITY_NONE, STOP_BITS_1);
 	set_rate(convert_baud(m_baud_config->read()));
 }
