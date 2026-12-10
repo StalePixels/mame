@@ -84,6 +84,7 @@ specnext_dma_device::specnext_dma_device(const machine_config &mconfig, const ch
 	: z80dma_device(mconfig, SPECNEXT_DMA, tag, owner, clock, false)
 	, m_in_sram_cb(*this, 0)
 	, m_out_sram_cb(*this)
+	, m_in_wait_n_cb(*this, 1)
 	, m_ddma_en(false)
 {
 }
@@ -290,6 +291,7 @@ void specnext_dma_device::write(u8 data)
 
 void specnext_dma_device::do_read()
 {
+	m_wait_sample = !DDMA_FILL; // fill has no read cycle
 	if (DDMA_FILL)
 		m_latch = m_fill;
 	else if (DDMA_PHYSICAL && (PORTA_IS_SOURCE ? PORTA_MEMORY : PORTB_MEMORY))
@@ -300,6 +302,7 @@ void specnext_dma_device::do_read()
 
 void specnext_dma_device::do_write()
 {
+	m_wait_sample = true;
 	if ((m_ddma_flags & 0x0f) == 0)
 	{
 		z80dma_device::do_write();
@@ -341,6 +344,15 @@ void specnext_dma_device::do_write()
 
 TIMER_CALLBACK_MEMBER(specnext_dma_device::clock_w)
 {
+	// TRANSFERING_READ_4 and _WRITE_4 end a bus cycle only when wait_n_i is high at the falling edge
+	// before the clock; until then the strobe stays up (dma.vhd:142-153, 337-342, 407-410)
+	if (m_wait_sample)
+	{
+		if (!m_in_wait_n_cb())
+			return;
+		m_wait_sample = false;
+	}
+
 	if (m_dma_delay)
 	{
 		if (m_dma_seq == SEQ_WAIT_READY)
@@ -407,6 +419,7 @@ void specnext_dma_device::device_start()
 	save_item(NAME(m_dma_delay));
 	save_item(NAME(m_r2_portB_preescaler_s));
 	save_item(NAME(m_dma_timer_0));
+	save_item(NAME(m_wait_sample));
 
 	save_item(NAME(m_ddma_en));
 	save_item(NAME(m_ddma_cmd));
@@ -441,6 +454,7 @@ void specnext_dma_device::device_reset()
 	m_dma_delay = 0;
 	m_r2_portB_preescaler_s = 0;
 	m_dma_timer_0 = 0;
+	m_wait_sample = false;
 
 	m_ddma_cmd = 0;
 	m_ddma_num_follow = 0;

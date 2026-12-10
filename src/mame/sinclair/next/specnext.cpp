@@ -67,6 +67,13 @@ namespace {
 
 #define TIMINGS_PERFECT     0
 
+// SPI master (serial/spi_master.vhd, instance at zxnext.vhd:3282) runs on the CPU clock, twice SCK.
+// A transfer begins at the clock edge where spi_begin is high; the master can begin the next one 16
+// clocks later, at count 15 (spi_master.vhd:82, 86-98), and miso_dat takes the byte 17 clocks
+// later, when state_last_d is high (spi_master.vhd:134-143, 159-168).
+constexpr unsigned SPI_BYTE_CLOCKS = 16;
+constexpr unsigned SPI_LATCH_CLOCKS = 17;
+
 constexpr u8 INT_PRIORITY_LINE     = 0;
 constexpr u8 INT_PRIORITY_UART0_RX = 1;
 constexpr u8 INT_PRIORITY_UART1_RX = 2;
@@ -193,6 +200,15 @@ protected:
 	u8 spi_data_r();
 	void spi_data_w(u8 data);
 	void spi_miso_w(u8 data);
+	u8 spi_shift(u8 mosi);
+	void spi_transfer(u64 begin, u8 mosi);
+	void spi_cpu_access(u8 mosi);
+	u64 spi_dma_access(u8 mosi);
+	u64 spi_dma_clock() const;
+	bool spi_wait_n(u64 clk) const;
+	int dma_wait_n_r();
+	u8 spi_latch_at(u64 clk) const;
+	void spi_latch_update(u64 clk);
 	void i2c_scl_w(u8 data);
 	template <u8 Reg> u8 uart_reg_r();
 	template <u8 Reg> void uart_reg_w(u8 data);
@@ -649,6 +665,16 @@ private:
 	bool m_spi_clock_state;
 	u8 m_spi_mosi_dat;
 	u8 m_spi_miso_dat;
+	// SPI master, timed in CPU clocks (maincpu total_cycles)
+	u8 m_spi_miso_latch = 0; // miso_dat, 0 at power on (spi_master.vhd:74)
+	u64 m_spi_ready = 0; // first clock the master can begin a transfer
+	u64 m_spi_last_begin = 0; // last clock a transfer began at count 15: state_last_d is high after it
+	// Bytes miso_dat has not taken yet, oldest first: a transfer begins at least 16 clocks after
+	// the one before, and its byte is taken 17 clocks after it begins, so at most two wait.
+	u8 m_spi_latch_count = 0;
+	u8 m_spi_latch_dat[2] = { 0, 0 };
+	u64 m_spi_latch_clk[2] = { 0, 0 };
+	bool m_dma_io = false; // the I/O access in progress is the DMA's
 	bool m_i2c_scl_data;
 	bool m_i2c_sda_data;
 };
@@ -1294,9 +1320,117 @@ void specnext_state::port_e7_reg_w(u8 data)
 	m_sdcards[1]->spi_ss_w(BIT(~m_port_e7_reg, 1));
 }
 
+// One byte through the cards, at once
+u8 specnext_state::spi_shift(u8 mosi)
+{
+	for (u8 m = 0x80; m; m >>= 1)
+	{
+		for (int i = 0; i < 2; ++i)
+		{
+			m_sdcards[i]->spi_mosi_w(mosi & m ? 1 : 0);
+			m_sdcards[i]->spi_clock_w(CLEAR_LINE);
+			m_sdcards[i]->spi_clock_w(ASSERT_LINE);
+		}
+	}
+	return m_spi_miso_dat;
+}
+
+void specnext_state::spi_transfer(u64 begin, u8 mosi)
+{
+	if (begin == m_spi_ready)
+		m_spi_last_begin = begin;
+	spi_latch_update(begin);
+	m_spi_latch_dat[m_spi_latch_count] = spi_shift(mosi);
+	m_spi_latch_clk[m_spi_latch_count] = begin + SPI_LATCH_CLOCKS;
+	m_spi_latch_count++;
+	m_spi_ready = begin + SPI_BYTE_CLOCKS;
+}
+
+// miso_dat after the clock edge clk
+u8 specnext_state::spi_latch_at(u64 clk) const
+{
+	u8 data = m_spi_miso_latch;
+	for (u8 i = 0; i < m_spi_latch_count && clk >= m_spi_latch_clk[i]; i++)
+		data = m_spi_latch_dat[i];
+	return data;
+}
+
+void specnext_state::spi_latch_update(u64 clk)
+{
+	while (m_spi_latch_count && clk >= m_spi_latch_clk[0])
+	{
+		m_spi_miso_latch = m_spi_latch_dat[0];
+		m_spi_latch_dat[0] = m_spi_latch_dat[1];
+		m_spi_latch_clk[0] = m_spi_latch_clk[1];
+		m_spi_latch_count--;
+	}
+}
+
+// MAME's Z80 calls the port handler at the start of the I/O M-cycle, clock clk.  The T80N I/O
+// cycle is T1, an automatic wait, T2, T3 (t80n.vhd:1706, 1781-1783).  IORQ_n with RD_n or WR_n is
+// low from the rising edge after the first T1 to the falling edge in T3 (t80na.vhd:151-154,
+// 335-357), and iord/iowr are levels (zxnext.vhd:2705-2706), so the master sees the access at
+// clk + 2 and clk + 3.  It begins a transfer at the first of these where it is idle or at count 15
+// (spi_master.vhd:82); at neither, the access is lost.  A read sends 0xff (spi_master.vhd:109-110).
+void specnext_state::spi_cpu_access(u8 mosi)
+{
+	const u64 clk = m_maincpu->total_cycles();
+	const u64 begin = std::max<u64>(clk + 2, m_spi_ready);
+	if (begin <= clk + 3)
+		spi_transfer(begin, mosi);
+}
+
+// spi_wait_n after the clock edge clk: state_idle or state_last_d (spi_master.vhd:177)
+bool specnext_state::spi_wait_n(u64 clk) const
+{
+	return clk >= m_spi_ready || clk == m_spi_last_begin;
+}
+
+// The CPU clock count at the DMA's clock: the CPU may have run past it in its timeslice
+u64 specnext_state::spi_dma_clock() const
+{
+	const attotime now = machine().time();
+	const attotime local = m_maincpu->local_time();
+	const attotime half = m_maincpu->clocks_to_attotime(1) / 2;
+	return (local >= now)
+		? m_maincpu->total_cycles() - m_maincpu->attotime_to_clocks(local - now + half)
+		: m_maincpu->total_cycles() + m_maincpu->attotime_to_clocks(now - local + half);
+}
+
+// The DMA's strobes reach the master through the CPU bus (zxnext.vhd:1828-1831), and the DMA holds
+// them up until it samples wait_n_i high (dma.vhd:142-153).  The master sees the strobe at every
+// clock edge until then, and begins a transfer at each one where it is idle or at count 15
+// (spi_master.vhd:82).  Returns the last edge the master sees the strobe at.
+u64 specnext_state::spi_dma_access(u8 mosi)
+{
+	for (u64 clk = spi_dma_clock(); ; clk++)
+	{
+		if (clk >= m_spi_ready)
+			spi_transfer(clk, mosi);
+		if (spi_wait_n(clk))
+			return clk;
+	}
+}
+
+// dma_wait_n is z80_wait_n and spi_wait_n (zxnext.vhd:1844).  The SRAM wait at 28 MHz in z80_wait_n
+// is adjust_wait in dma_mreq_r and dma_sram_r.
+int specnext_state::dma_wait_n_r()
+{
+	return spi_wait_n(spi_dma_clock() - 1);
+}
+
 u8 specnext_state::spi_data_r()
 {
+#if TIMINGS_PERFECT
 	u8 din = m_spi_miso_dat;
+#else
+	// the DMA takes the data at the falling edge where its strobe ends (dma.vhd:147-153, 163-170)
+	if (m_dma_io && !machine().side_effects_disabled())
+		return spi_latch_at(spi_dma_access(0xff));
+
+	// the CPU takes the data at the falling edge in T3 (t80na.vhd:214-221)
+	u8 din = spi_latch_at(m_maincpu->total_cycles() + 3);
+#endif
 	if (!machine().side_effects_disabled())
 		spi_data_w(0xff);
 
@@ -1310,15 +1444,10 @@ void specnext_state::spi_data_w(u8 data)
 	m_spi_clock_cycles = 8;
 	m_spi_clock->adjust(m_maincpu->clocks_to_attotime(1) / 4, 0, m_maincpu->clocks_to_attotime(1) / 4);
 #else
-	for (u8 m = 0x80; m; m >>= 1)
-	{
-		for (int i = 0; i < 2; ++i)
-		{
-			m_sdcards[i]->spi_mosi_w(m_spi_mosi_dat & m ? 1 : 0);
-			m_sdcards[i]->spi_clock_w(CLEAR_LINE);
-			m_sdcards[i]->spi_clock_w(ASSERT_LINE);
-		}
-	}
+	if (m_dma_io)
+		spi_dma_access(data);
+	else
+		spi_cpu_access(data);
 #endif
 }
 
@@ -3781,6 +3910,12 @@ void specnext_state::machine_start()
 	save_item(NAME(m_spi_clock_state));
 	save_item(NAME(m_spi_mosi_dat));
 	save_item(NAME(m_spi_miso_dat));
+	save_item(NAME(m_spi_miso_latch));
+	save_item(NAME(m_spi_ready));
+	save_item(NAME(m_spi_last_begin));
+	save_item(NAME(m_spi_latch_count));
+	save_item(NAME(m_spi_latch_dat));
+	save_item(NAME(m_spi_latch_clk));
 	save_item(NAME(m_i2c_scl_data));
 	save_item(NAME(m_i2c_sda_data));
 
@@ -3960,6 +4095,11 @@ void specnext_state::machine_reset()
 	m_spi_clock->reset();
 	m_spi_clock_cycles = 0;
 	m_spi_clock_state = false;
+	// The master has no reset (zxnext.vhd:3285): a transfer in flight ends.  The CPU's clock count,
+	// which times the master, starts again from 0.
+	spi_latch_update(~u64(0));
+	m_spi_ready = 0;
+	m_spi_last_begin = 0;
 
 	port_ff_w(0x00);
 	m_divmmc_delayed_check = 0;
@@ -4289,10 +4429,11 @@ void specnext_state::tbblue(machine_config &config)
 	m_dma->out_busreq_callback().set_inputline(m_maincpu, Z80_INPUT_LINE_BUSREQ);
 	m_dma->in_mreq_callback().set(FUNC(specnext_state::dma_mreq_r));
 	m_dma->out_mreq_callback().set([this](offs_t offset, u8 data) { m_program.write_byte(offset, data); });
-	m_dma->in_iorq_callback().set([this](offs_t offset) { return m_io.read_byte(offset); });
-	m_dma->out_iorq_callback().set([this](offs_t offset, u8 data) { m_io.write_byte(offset, data); });
+	m_dma->in_iorq_callback().set([this](offs_t offset) { m_dma_io = true; const u8 data = m_io.read_byte(offset); m_dma_io = false; return data; });
+	m_dma->out_iorq_callback().set([this](offs_t offset, u8 data) { m_dma_io = true; m_io.write_byte(offset, data); m_dma_io = false; });
 	m_dma->in_sram_callback().set(FUNC(specnext_state::dma_sram_r));
 	m_dma->out_sram_callback().set([this](offs_t offset, u8 data) { m_ram->pointer()[offset & (m_ram->size() - 1)] = data; });
+	m_dma->in_wait_n_callback().set(FUNC(specnext_state::dma_wait_n_r));
 
 	ADDRESS_MAP_BANK(config, m_regs_map).set_map(&specnext_state::map_regs).set_options(ENDIANNESS_LITTLE, 8, 8, 0);
 
