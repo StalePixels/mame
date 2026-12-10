@@ -19,13 +19,30 @@
 #
 # Does nothing when the stamp matches the submodule commit and the outputs
 # exist. Links nothing itself. bash 3.2 and BSD tools.
+#
+# For Windows, everything goes to build-win/qemu: in an MSYS2 UCRT64
+# shell, and, with QEMU_CROSS_PREFIX set (x86_64-w64-mingw32-), as a
+# cross-build with MinGW-w64.
 
 set -e
 set -f
 
 MAME_DIR=$(cd "$(dirname "$0")/.." && pwd)
 SRC=$MAME_DIR/../qemu
+CROSS=${QEMU_CROSS_PREFIX:-}
+WINDOWS=
+if [ -n "$CROSS" ]; then
+	WINDOWS=1
+fi
+case "$(uname -s)" in
+	MINGW*) WINDOWS=1 ;;
+esac
 OUT=$MAME_DIR/build/qemu
+EXE=
+if [ -n "$WINDOWS" ]; then
+	OUT=$MAME_DIR/build-win/qemu
+	EXE=.exe
+fi
 LIB=$OUT/libqemu-pinesy.a
 DEPS=$OUT/libqemu-pinesy-deps.a
 FLAGS=$OUT/link-flags.txt
@@ -55,10 +72,14 @@ cd "$OUT"
 if [ ! -f build.ninja ]; then
 	# on Linux the objects go into libmame_pinesy.so, so they must be PIC
 	extra=()
-	case "$(uname -s)" in
-		Darwin) ;;
-		*) extra=(--extra-cflags=-fPIC --disable-pie) ;;
-	esac
+	if [ -n "$CROSS" ]; then
+		extra=(--cross-prefix="$CROSS")
+	elif [ -z "$WINDOWS" ]; then
+		case "$(uname -s)" in
+			Darwin) ;;
+			*) extra=(--extra-cflags=-fPIC --disable-pie) ;;
+		esac
+	fi
 	"$SRC/configure" \
 		"${extra[@]}" \
 		--target-list=arm-softmmu \
@@ -70,7 +91,7 @@ fi
 
 # On macOS the executable is linked as qemu-system-arm-unsigned and then
 # signed into qemu-system-arm.
-TARGET=qemu-system-arm
+TARGET=qemu-system-arm$EXE
 if ninja -t targets all | grep -q '^qemu-system-arm-unsigned:'; then
 	TARGET=qemu-system-arm-unsigned
 fi
@@ -78,14 +99,14 @@ fi
 # The link may go through a response file (cc @qemu-system-arm.rsp, as
 # meson writes it on Linux). Ninja deletes that file unless asked to keep
 # it, so relink once if it is missing.
-ninja -d keeprsp qemu-system-arm
+ninja -d keeprsp qemu-system-arm$EXE
 LINE=$(ninja -t commands "$TARGET" | tail -n 1)
 case "$LINE" in
 	*" @"*)
 		RSP=${LINE##* @}
 		if [ ! -f "$RSP" ]; then
 			rm -f "$TARGET"
-			ninja -d keeprsp qemu-system-arm
+			ninja -d keeprsp qemu-system-arm$EXE
 		fi
 		LINE="${LINE% @*} $(cat "$RSP")"
 		;;
@@ -98,6 +119,8 @@ first=1
 skip_next=0
 framework_next=0
 for t in $LINE; do
+	t=${t#\"}                                          # meson on Windows quotes
+	t=${t%\"}                                          # some arguments
 	if [ $first = 1 ]; then first=0; continue; fi      # the compiler driver
 	if [ $skip_next = 1 ]; then skip_next=0; continue; fi
 	if [ $framework_next = 1 ]; then
@@ -105,8 +128,9 @@ for t in $LINE; do
 	fi
 	case "$t" in
 		-o) skip_next=1 ;;
-		*system_main.c.o) ;;                          # QEMU's main()
-		*.o) OBJS+=("$t") ;;
+		*system_main.c.o|*system_main.c.obj) ;;       # QEMU's main()
+		*.o|*.obj) OBJS+=("$t") ;;
+		*.dll.a) FLAGLIST+=("$t") ;;                  # a Windows DLL's import library
 		*.a) LIBS+=("$t") ;;
 		-framework) framework_next=1 ;;
 		-l*|-L*|-Wl,-rpath,*|-pthread) FLAGLIST+=("$t") ;;
@@ -127,18 +151,20 @@ case "$(uname -s)" in
 		libtool -static -no_warning_for_no_symbols -o "$DEPS" "${LIBS[@]}"
 		;;
 	*)
+		# the names in ar's script are relative: MSYS2 does not turn its
+		# own paths into Windows ones there
 		{
-			echo "CREATE $LIB"
+			echo "CREATE ${LIB##*/}"
 			for o in "${OBJS[@]}"; do echo "ADDMOD $o"; done
 			echo "SAVE"
 			echo "END"
-		} | ar -M
+		} | "${CROSS}ar" -M
 		{
-			echo "CREATE $DEPS"
+			echo "CREATE ${DEPS##*/}"
 			for l in "${LIBS[@]}"; do echo "ADDLIB $l"; done
 			echo "SAVE"
 			echo "END"
-		} | ar -M
+		} | "${CROSS}ar" -M
 		;;
 esac
 
