@@ -14,6 +14,7 @@ public:
 
 	auto in_sram_callback() { return m_in_sram_cb.bind(); }
 	auto out_sram_callback() { return m_out_sram_cb.bind(); }
+	auto in_wait_n_callback() { return m_in_wait_n_cb.bind(); }
 
 	void dma_mode_w(bool dma_mode) { m_dma_mode = dma_mode; }
 	void dma_delay_w(bool dma_delay);
@@ -45,11 +46,13 @@ private:
 
 	devcb_read8 m_in_sram_cb;
 	devcb_write8 m_out_sram_cb;
+	devcb_read_line m_in_wait_n_cb; // wait_n_i, sampled at the falling edge before the DMA's clock
 
 	bool m_dma_mode; // 0 = zxn dma, 1 = z80 dma
 	bool m_dma_delay;
 	u8 m_r2_portB_preescaler_s;
 	u64 m_dma_timer_0;
+	bool m_wait_sample; // a bus cycle is in TRANSFERING_READ_4 or _WRITE_4
 
 	// zxnDDMA (port 0x6b only)
 	bool m_ddma_en;
