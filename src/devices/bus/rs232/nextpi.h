@@ -52,8 +52,6 @@ protected:
 };
 
 
-#if !defined(_WIN32)
-
 #include <string>
 #include <string_view>
 #include <vector>
@@ -69,7 +67,5 @@ std::string nextpi_fat32_read(util::random_read &image, u64 offset, std::string_
 bool nextpi_fat32_exists(util::random_read &image, u64 offset, std::string_view path);
 
 DECLARE_DEVICE_TYPE(NEXTPI, device_rs232_port_interface)
-
-#endif // !defined(_WIN32)
 
 #endif // MAME_BUS_RS232_NEXTPI_H

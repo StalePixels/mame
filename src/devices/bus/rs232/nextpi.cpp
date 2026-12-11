@@ -44,8 +44,6 @@
 #include "emu.h"
 #include "nextpi.h"
 
-#if !defined(_WIN32)
-
 // The Pi link is in the engine folder next to this MAME tree in the
 // pinesy repo.
 #include "../../../../../engine/pi/pinesy_pi.h"
@@ -67,7 +65,6 @@ extern "C" {
 
 #include <algorithm>
 #include <cctype>
-#include <cerrno>
 #include <cstdarg>
 #include <cstdlib>
 #include <cstring>
@@ -79,23 +76,10 @@ extern "C" {
 #include <system_error>
 #include <vector>
 
-#include <netdb.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
-
 
 namespace {
 
 constexpr unsigned IN_HIGH_WATER = 4096;
-
-// The Pi can exit while the card writes to its UART; that write must not
-// raise SIGPIPE
-#if defined(MSG_NOSIGNAL)
-constexpr int UART_SEND_FLAGS = MSG_NOSIGNAL;
-#else
-constexpr int UART_SEND_FLAGS = 0; // the link sets SO_NOSIGPIPE
-#endif
 
 
 bool write_file(std::filesystem::path const &path, std::vector<u8> const &data)
@@ -285,7 +269,7 @@ DTBLOB_T *dt_load(std::vector<u8> &data, int padding)
 {
 	if (data.empty())
 		return nullptr;
-	FILE *const fp = fmemopen(data.data(), data.size(), "rb");
+	FILE *const fp = pinesy_pi_memory_file(data.data(), data.size());
 	if (!fp)
 		return nullptr;
 	return dtoverlay_load_dtb_from_fp(fp, DTOVERLAY_PADDING(padding)); // closes fp
@@ -346,7 +330,7 @@ std::string dt_merge(device_t const &dev, util::random_read &image, u64 offset, 
 	std::vector<u8> map;
 	FILE *map_fp = nullptr;
 	if (compatible && nextpi_fat32_read(image, offset, overlays.substr(0, overlays.rfind('/') + 1) + "overlay_map.dtb", map).empty() && !map.empty())
-		map_fp = fmemopen(map.data(), map.size(), "rb");
+		map_fp = pinesy_pi_memory_file(map.data(), map.size());
 	dtoverlay_init_map_from_fp(map_fp, compatible, compatible_length);
 
 	std::string err;
@@ -421,49 +405,6 @@ std::string dt_merge(device_t const &dev, util::random_read &image, u64 offset, 
 }
 
 
-// QEMU's -gdb tcp:host:port listens on every address of host that it
-// can bind, and calls exit() only when it binds none.  Every address of
-// host must be free, or a client may reach another program.
-std::string gdb_port_check(char const *host, int port)
-{
-	if ((port < 1) || (port > 65535))
-		return util::string_format("Pi GDB port %d is not between 1 and 65535", port);
-
-	addrinfo hints;
-	std::memset(&hints, 0, sizeof(hints));
-	hints.ai_flags = AI_PASSIVE;
-	hints.ai_socktype = SOCK_STREAM;
-	addrinfo *res = nullptr;
-	std::string const service = std::to_string(port);
-	int const rc = ::getaddrinfo(*host ? host : nullptr, service.c_str(), &hints, &res);
-	if (rc)
-		return util::string_format("cannot find the address of %s for the Pi GDB port: %s", host, ::gai_strerror(rc));
-
-	std::string err;
-	for (addrinfo const *e = res; e && err.empty(); e = e->ai_next)
-	{
-		int const sock = ::socket(e->ai_family, e->ai_socktype, e->ai_protocol);
-		if (sock < 0)
-			continue; // QEMU skips an address family the system does not have
-		int const one = 1;
-		::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-		if (e->ai_family == AF_INET6)
-			::setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
-		if (::bind(sock, e->ai_addr, e->ai_addrlen) || ::listen(sock, 1))
-		{
-			int const binderr = errno;
-			char addr[NI_MAXHOST];
-			if (::getnameinfo(e->ai_addr, e->ai_addrlen, addr, sizeof(addr), nullptr, 0, NI_NUMERICHOST))
-				std::snprintf(addr, sizeof(addr), "%s", host);
-			err = util::string_format("cannot use Pi GDB port %d on %s: %s", port, addr, std::strerror(binderr));
-		}
-		::close(sock);
-	}
-	::freeaddrinfo(res);
-	return err;
-}
-
-
 // Writes the boot files to a folder of their own and starts the Pi with
 // them.  gdb is QEMU's -gdb device, empty for no GDB stub; gdb_wait holds
 // the Pi at its first instruction until it is continued.
@@ -474,8 +415,8 @@ std::string start_pi(std::string const &image, std::vector<u8> const &kernel, st
 	pinesy_pi_stop();
 
 	std::error_code ec;
-	std::filesystem::path const folder = std::filesystem::temp_directory_path(ec) / util::string_format("pinesy-pi-%d", int(::getpid()));
-	if (ec || (!std::filesystem::create_directories(folder, ec) && ec))
+	std::filesystem::path const folder = pinesy_pi_temporary_folder();
+	if (folder.empty() || (!std::filesystem::create_directories(folder, ec) && ec))
 		return "cannot create the temporary folder for the Pi boot files";
 
 	if (!write_file(folder / "kernel.img", kernel) || !write_file(folder / "cmdline.txt", cmdline)
@@ -589,7 +530,7 @@ private:
 	emu_timer *m_i2s_timer;
 	double m_i2s_rate;
 	double m_i2s_level;
-	int m_fd;
+	bool m_uart;
 	std::deque<u8> m_in;
 	std::deque<u8> m_out;
 };
@@ -611,7 +552,7 @@ nextpi_device::nextpi_device(machine_config const &mconfig, char const *tag, dev
 	, m_i2s_timer(nullptr)
 	, m_i2s_rate(0.0)
 	, m_i2s_level(0.0)
-	, m_fd(-1)
+	, m_uart(false)
 {
 }
 
@@ -641,7 +582,7 @@ void nextpi_device::device_reset()
 	m_i2s_timer->adjust(attotime::never);
 	m_i2s_rate = 0.0;
 
-	if (m_fd >= 0)
+	if (m_uart)
 		m_poll_timer->adjust(attotime::from_msec(1), 0, attotime::from_msec(1));
 
 	// The host sets its SPI handlers when it starts, before the first reset
@@ -742,7 +683,7 @@ std::pair<std::error_condition, std::string> nextpi_device::call_load()
 			int const port = options.int_value("pi_gdb_port");
 			if ((machine().debug_flags & DEBUG_FLAG_ENABLED) && !std::strcmp(options.value("debugger"), "gdbstub") && (port == options.int_value("debugger_port")))
 				return std::make_pair(image_error::UNSPECIFIED, util::string_format("Pi GDB port %d is the Next's GDB port; give the Pi another port", port));
-			std::string const porterr = gdb_port_check(options.value("debugger_host"), port);
+			std::string const porterr = pinesy_pi_gdb_port_check(options.value("debugger_host"), port);
 			if (!porterr.empty())
 				return std::make_pair(image_error::UNSPECIFIED, porterr);
 			gdb = util::string_format("tcp:%s:%d", options.value("debugger_host"), port);
@@ -760,7 +701,7 @@ std::pair<std::error_condition, std::string> nextpi_device::call_load()
 		logerror("starting QEMU:%s\n", line);
 	}
 
-	m_fd = pinesy_pi_uart();
+	m_uart = pinesy_pi_uart_open();
 	m_in.clear();
 	m_out.clear();
 	m_poll_timer->adjust(attotime::from_msec(1), 0, attotime::from_msec(1));
@@ -774,7 +715,7 @@ void nextpi_device::call_unload()
 	if (!machine().hard_reset_pending() || machine().exit_pending())
 		pinesy_pi_stop();
 
-	m_fd = -1;
+	m_uart = false;
 	m_in.clear();
 	m_out.clear();
 	m_poll_timer->adjust(attotime::never);
@@ -785,13 +726,13 @@ void nextpi_device::call_unload()
 
 TIMER_CALLBACK_MEMBER(nextpi_device::poll)
 {
-	if (m_fd < 0)
+	if (!m_uart)
 		return;
 
 	while (!m_out.empty())
 	{
 		u8 const byte = m_out.front();
-		if (::send(m_fd, &byte, 1, UART_SEND_FLAGS) != 1)
+		if (pinesy_pi_uart_send(&byte, 1) != 1)
 			break;
 		m_out.pop_front();
 	}
@@ -799,8 +740,8 @@ TIMER_CALLBACK_MEMBER(nextpi_device::poll)
 	while (m_in.size() < IN_HIGH_WATER)
 	{
 		u8 buffer[256];
-		ssize_t const actual = ::read(m_fd, buffer, sizeof(buffer));
-		if (actual <= 0)
+		size_t const actual = pinesy_pi_uart_receive(buffer, sizeof(buffer));
+		if (!actual)
 			break;
 		m_in.insert(m_in.end(), buffer, buffer + actual);
 	}
@@ -889,10 +830,10 @@ void nextpi_device::tra_complete()
 
 void nextpi_device::received_byte(u8 byte)
 {
-	if (m_fd < 0)
+	if (!m_uart)
 		return;
 
-	if (m_out.empty() && (::send(m_fd, &byte, 1, UART_SEND_FLAGS) == 1))
+	if (m_out.empty() && (pinesy_pi_uart_send(&byte, 1) == 1))
 		return;
 	m_out.push_back(byte);
 }
@@ -901,5 +842,3 @@ void nextpi_device::received_byte(u8 byte)
 
 
 DEFINE_DEVICE_TYPE_PRIVATE(NEXTPI, device_rs232_port_interface, nextpi_device, "nextpi", "Raspberry Pi Zero running NextPi (QEMU)")
-
-#endif // !defined(_WIN32)
