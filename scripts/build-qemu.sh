@@ -15,10 +15,11 @@
 #                                clash with the real code if force-loaded
 #   build/qemu/link-flags.txt    the -L, -l, -framework, rpath and shared
 #                                library arguments from the same link
-#   build/qemu/stamp             the submodule commit these were built from
 #
-# Does nothing when the stamp matches the submodule commit and the outputs
-# exist. Links nothing itself. bash 3.2 and BSD tools.
+# Builds the qemu tree as it is, uncommitted changes included: ninja
+# decides what to rebuild, and the archives are made again when ninja
+# linked QEMU again or one of them is missing. Links nothing itself.
+# bash 3.2 and BSD tools.
 #
 # For Windows, everything goes to build-win/qemu: in an MSYS2 UCRT64
 # shell, and, with QEMU_CROSS_PREFIX set (x86_64-w64-mingw32-), as a
@@ -46,26 +47,13 @@ fi
 LIB=$OUT/libqemu-pinesy.a
 DEPS=$OUT/libqemu-pinesy-deps.a
 FLAGS=$OUT/link-flags.txt
-STAMP=$OUT/stamp
 
 if [ ! -f "$SRC/configure" ]; then
 	echo "build-qemu: $SRC is empty; run: git submodule update --init qemu (in the pinesy repo)" >&2
 	exit 1
 fi
 
-# A copy of the tree without git (as a Flatpak build gets) has no commit;
-# its stamp is "unversioned".
-if [ -e "$SRC/.git" ]; then
-	COMMIT=$(git -C "$SRC" rev-parse HEAD)
-else
-	COMMIT=unversioned
-fi
-if [ -f "$STAMP" ] && [ -f "$LIB" ] && [ -f "$DEPS" ] && [ -f "$FLAGS" ] &&
-   [ "$(cat "$STAMP")" = "$COMMIT" ]; then
-	exit 0
-fi
-
-echo "build-qemu: building QEMU $COMMIT in $OUT"
+echo "build-qemu: building QEMU in $OUT"
 mkdir -p "$OUT"
 cd "$OUT"
 
@@ -99,7 +87,13 @@ fi
 # The link may go through a response file (cc @qemu-system-arm.rsp, as
 # meson writes it on Linux). Ninja deletes that file unless asked to keep
 # it, so relink once if it is missing.
-ninja -d keeprsp qemu-system-arm$EXE
+built=$(ninja -d keeprsp qemu-system-arm$EXE) || { echo "$built"; exit 1; }
+echo "$built"
+if ! echo "$built" | grep -q "Linking target" &&
+   [ -f "$LIB" ] && [ -f "$DEPS" ] && [ -f "$FLAGS" ]; then
+	echo "build-qemu: QEMU is up to date"
+	exit 0
+fi
 LINE=$(ninja -t commands "$TARGET" | tail -n 1)
 case "$LINE" in
 	*" @"*)
@@ -171,5 +165,4 @@ esac
 : > "$FLAGS"
 for f in "${FLAGLIST[@]}"; do echo "$f" >> "$FLAGS"; done
 
-echo "$COMMIT" > "$STAMP"
 echo "build-qemu: wrote $LIB (${#OBJS[@]} objects), $DEPS (${#LIBS[@]} libraries), $FLAGS"
